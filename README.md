@@ -113,8 +113,20 @@ curl -s http://localhost:8000/jobs/JOB-R-1 | python -m json.tool
 重启时服务会自动：
 
 - 把上次残留在 `processing` 的文档重置为 `pending`（这些没有结果，允许重派）；
-- 把卡在 `running` 的作业标记为 `interrupted`，等待显式 resume；
+- 把卡在 `running` 且仍有未完成文档的作业标记为 `interrupted`，等待显式 resume；
+- **若每篇文档都已记为 `succeeded` / `failed`，直接按有无失败把作业恢复为
+  `completed` / `completed_with_failures`**——即使作业行还停在 `interrupted`
+  （包括旧版本已经写成 `interrupted` 的旧库），启动恢复、`GET /jobs/{id}` 与
+  `POST /jobs/{id}/resume` 三处都会做这一核对，作业不会再永远显示“中断”；
 - **不触碰任何 `succeeded` / `failed` 行**。
+
+OOM 缩批的落库是**一个原子事务**（`Database.settle_oom_batch()`，
+`BEGIN IMMEDIATE` 内同时写）：部分分类结果置 `succeeded`、未处理篇退回
+`pending`、新的（减半）`current_batch_size` 一起 COMMIT。进程在 COMMIT 前
+被杀，则三处写入整体回滚，重启后按最近一次完整状态（整批仍被认领/随后重置为
+pending、旧批大小）重派；COMMIT 后被杀，重启就按已落库的更小批大小派发，
+已提交的部分结果零重派。普通整批成功仍是逐篇独立提交，写到一半退出时，
+已提交的前缀保留，其余重置后续跑。
 
 并发保证有两层：
 
@@ -151,9 +163,14 @@ loop:
         if size == 1:
             该篇 mark_failed(document_exceeds_vram_limit, 测算原因)
         else:
-            OOM 未处理完的文档 release 回 pending
-            size = max(1, size // 2)，持久化到 jobs.current_batch_size
+            【一个原子事务】部分结果置 succeeded
+                          + OOM 未处理篇 release 回 pending
+                          + size = max(1, size // 2) 写入 current_batch_size
 ```
+
+崩溃一致性：复合事务要么整体生效要么整体回滚，不会出现“文档已退回 pending
+却仍按缩批前大小派发”的撕裂状态；所有文档已终态而来不及写作业终态时，
+重启/查询/resume 会把作业核对为完成态，再次 resume 不新增任何派发记录。
 
 终止性：每次 OOM 必然带来「已有部分成功」「批大小减半（严格变小）」或
 「单篇标记失败（少一篇 pending）」三者之一，因此不会死循环；
@@ -217,10 +234,14 @@ pip install -r requirements.txt
 pip install pytest httpx          # 仅自测需要
 
 uvicorn app.main:app --reload     # http://127.0.0.1:8000/docs
-python -m pytest -q               # 21 个单元/接口/并发/重启测试
+python -m pytest -q               # 37 个单元/接口/并发/重启/崩溃恢复测试
 
 # 端到端：脚本会自起 uvicorn、跑三大场景、SIGKILL 后重启并并发 resume
 python scripts/selftest.py all
+
+# 崩溃定点自测：真实子进程在“缩批事务 COMMIT 前/后”“逐篇结算写到一半”
+# “全部终态但作业未结算”四个点 os._exit(137)，再重启核对（仅用标准库驱动）
+python scripts/crash_recovery_selftest.py
 
 # 或对已 compose 启动的服务跑 HTTP 场景：
 python scripts/selftest.py remote --base-url http://localhost:8000
@@ -238,15 +259,17 @@ python scripts/selftest.py remote --base-url http://localhost:8000 \
 ```
 app/
   config.py    # 环境变量配置与显存模型常数
-  db.py        # SQLite schema、原子认领、终态排除、崩溃重置、派发流水
+  db.py        # SQLite schema、原子认领、OOM 复合结算事务、崩溃恢复/完成态核对、派发流水
+  faults.py    # 仅自测用的环境变量定点崩溃钩子（默认完全不生效）
   node.py      # 模拟分类节点：显存估算、部分结果 + OOM、确定性分类
   runner.py    # 缩批重试循环、单篇失败隔离、RunManager 并发去重
   models.py    # Pydantic schema（/docs 文档）
   demo.py      # 一键演示数据
   main.py      # FastAPI 路由 / lifespan / 序列化
-tests/         # pytest：节点、原子认领与多线程竞争、runner 重启/并发、HTTP API
+tests/         # pytest：节点、原子认领与多线程竞争、runner 重启/并发、HTTP API、崩溃恢复
 scripts/
-  selftest.py  # 零三方依赖的端到端自测（含 SIGKILL 重启 + 8 并发 resume）
+  selftest.py                # 零三方依赖的端到端自测（含 SIGKILL 重启 + 8 并发 resume）
+  crash_recovery_selftest.py # 真实进程定点崩溃：缩批写一半/全终态未结算/逐篇写一半
 data/          # SQLite bind mount 目录（*.db 已 gitignore）
 Dockerfile  docker-compose.yml  requirements.txt
 ```
@@ -262,6 +285,8 @@ Dockerfile  docker-compose.yml  requirements.txt
 - 未实现鉴权 / 多租户 / 分页（作业与单作业文档量在归档批处理场景内）；
   `GET /jobs` 默认最近 100 条。
 - 本仓库在无 Docker daemon 的环境中开发，`docker compose up --build`
-  未在该环境实际执行；等价的容器启动命令
-  （`uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1`）
-  已用 Python 3.11 + 锁定版本完整跑通，compose YAML 已做解析校验。
+  未在该环境实际执行；compose YAML 已做解析校验，且已用 Python 3.11 +
+  锁定版本按镜像内等价命令
+  （`uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1`）完整跑通
+  `/docs`、建作业、续跑、派发流水与全部崩溃恢复自测。任何装有 Docker +
+  Compose 插件的机器上仍可直接 `docker compose up --build`。

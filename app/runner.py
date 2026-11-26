@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from .db import Database
+from .db import Database, completion_status
+from .faults import maybe_crash, note_success_mark
 from .node import SimulatedClassificationNode
 
 logger = logging.getLogger("classifier.runner")
@@ -83,22 +84,33 @@ class RunManager:
 
                 result = await self.node.classify_batch(batch, limit_mb)
 
-                for item in result.succeeded:
-                    self.db.mark_succeeded(
-                        job_id,
-                        int(item["seq"]),
-                        str(item["category"]),
-                        float(item["confidence"]),
-                    )
-
                 if not result.oom_occurred:
-                    # Whole batch classified.  Batch size stays stable; we
-                    # never need to grow it for correctness.
+                    # Whole batch fit.  Each mark is its own committed
+                    # settlement, so a kill halfway leaves a durable prefix
+                    # and restart continues after the last complete mark.
+                    for item in result.succeeded:
+                        self.db.mark_succeeded(
+                            job_id,
+                            int(item["seq"]),
+                            str(item["category"]),
+                            float(item["confidence"]),
+                        )
+                        note_success_mark()
+                    # Batch size stays stable; we never need to grow it for
+                    # correctness.
                     continue
 
                 oom = result.oom
                 assert oom is not None
-                succeeded_seqs = {int(i["seq"]) for i in result.succeeded}
+                succeeded_items = [
+                    {
+                        "seq": int(item["seq"]),
+                        "category": str(item["category"]),
+                        "confidence": float(item["confidence"]),
+                    }
+                    for item in result.succeeded
+                ]
+                succeeded_seqs = {item["seq"] for item in succeeded_items}
                 unfinished = [
                     d for d in batch if int(d["seq"]) not in succeeded_seqs
                 ]
@@ -130,30 +142,39 @@ class RunManager:
                     )
                     continue
 
-                # Give the OOM remainder back and retry with a smaller
-                # batch (halved, at least 1).  Partial results are already
-                # durable and will never be dispatched again.
-                self.db.release_to_pending(
-                    job_id, [int(d["seq"]) for d in unfinished], owner
+                # Partial results, giving the OOM remainder back and persisting
+                # the halved batch size commit as ONE transaction: a crash can
+                # never leave a torn shrink (pending remainder with the old
+                # batch size, or vice versa).
+                new_batch_size = max(1, batch_size // 2)
+                self.db.settle_oom_batch(
+                    job_id,
+                    succeeded=succeeded_items,
+                    release_seqs=[int(d["seq"]) for d in unfinished],
+                    new_batch_size=new_batch_size,
+                    owner=owner,
                 )
-                batch_size = max(1, batch_size // 2)
-                self.db.update_current_batch_size(job_id, batch_size)
+                # Self-test hook: exit only AFTER the atomic shrink
+                # settlement committed, so restart must observe and reuse the
+                # new batch size.  Inert unless the env var arms this point.
+                maybe_crash("oom_after_commit")
                 logger.info(
                     "job %s OOM at seq=%s; %d partial ok, %d released; "
-                    "batch_size shrunk to %d",
+                    "batch_size shrunk to %d (atomic settlement)",
                     job_id,
                     oom.next_seq,
-                    len(result.succeeded),
+                    len(succeeded_items),
                     len(unfinished),
-                    batch_size,
+                    new_batch_size,
                 )
+                batch_size = new_batch_size
 
+            # Self-test hook: every document is terminal but the job's final
+            # status has not been written yet.  Inert unless
+            # CLASSIFIER_CRASH_AT contains before_job_finalize.
+            maybe_crash("before_job_finalize")
             counts = self.db.status_counts(job_id)
-            final_status = (
-                "completed_with_failures"
-                if counts["failed"] > 0
-                else "completed"
-            )
+            final_status = completion_status(counts["failed"])
             self.db.set_job_status(job_id, final_status, set_finished=True)
             logger.info(
                 "job %s finished: %s (%s)", job_id, final_status, counts

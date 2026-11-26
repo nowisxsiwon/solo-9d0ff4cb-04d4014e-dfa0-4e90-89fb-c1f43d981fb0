@@ -17,13 +17,24 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Iterable
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .faults import maybe_crash
+
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def completion_status(failed_count: int) -> str:
+    """Factual job status once every document is terminal."""
+    return "completed_with_failures" if failed_count > 0 else "completed"
+
+
+TERMINAL_JOB_STATUSES = ("completed", "completed_with_failures")
 
 
 SCHEMA_SQL = """
@@ -120,6 +131,27 @@ class Database:
     def init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
+
+    @contextmanager
+    def transaction(self):
+        """Serialize and wrap a block in one ``BEGIN IMMEDIATE`` transaction.
+
+        Nested calls on the same thread reuse the RLock, but callers should
+        not issue explicit BEGIN/COMMIT inside the block; the granular write
+        methods simply execute against the open transaction and therefore
+        commit atomically together when used here.
+        """
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                yield self._conn
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    # Descriptive alias.
+    immediate_transaction = transaction
 
     def seed_node_settings(self, vram_limit_mb: int, delay_ms: int) -> None:
         with self._lock:
@@ -397,6 +429,68 @@ class Database:
                 (error_code, error_message, now, now, job_id, seq),
             )
 
+    def settle_oom_batch(
+        self,
+        job_id: str,
+        *,
+        succeeded: Iterable[dict[str, Any]],
+        release_seqs: Iterable[int],
+        new_batch_size: int,
+        owner: str | None = None,
+    ) -> None:
+        """Atomically commit the whole OOM settlement.
+
+        The three effects required to survive a crash *together*:
+
+        1. partial classification results become ``succeeded``;
+        2. the unprocessed remainder is returned to ``pending``;
+        3. the halved batch size is persisted on the job row.
+
+        All statements run in one ``BEGIN IMMEDIATE`` transaction.  A
+        process exit before COMMIT rolls every effect back, leaving the
+        claimed rows ``processing`` and the old batch size -- recovery then
+        simply re-dispatches the whole batch ("latest complete settlement").
+        """
+        items = list(succeeded)
+        seqs = [int(s) for s in release_seqs]
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                # Reuse the granular writers (reentrant lock; their statements
+                # participate in this open transaction) so instrumentation and
+                # per-writer invariants stay identical.
+                for item in items:
+                    self.mark_succeeded(
+                        job_id,
+                        int(item["seq"]),
+                        str(item["category"]),
+                        float(item["confidence"]),
+                    )
+                if seqs:
+                    if owner is not None:
+                        self.release_to_pending(job_id, seqs, owner)
+                    else:
+                        now = utc_now_iso()
+                        self._conn.execute(
+                            "UPDATE documents SET status = 'pending', "
+                            "claimed_by = NULL, claimed_at = NULL, "
+                            "updated_at = ? WHERE job_id = ? "
+                            "AND status = 'processing' "
+                            f"AND seq IN ({','.join('?' for _ in seqs)})",
+                            (now, job_id, *seqs),
+                        )
+                self.update_current_batch_size(job_id, int(new_batch_size))
+                # Self-test hook: hard exit after all writes but before the
+                # commit, deterministically creating a "shrink write half
+                # done" process crash.  Inert unless CLASSIFIER_CRASH_AT is set.
+                maybe_crash("oom_settle_pre_commit")
+                self._conn.execute("COMMIT")
+            except BaseException:
+                # os._exit bypasses this entirely (intended); ordinary errors
+                # roll the compound settlement back as one unit.
+                self._conn.execute("ROLLBACK")
+                raise
+
     def release_to_pending(
         self, job_id: str, seqs: Iterable[int], owner: str
     ) -> int:
@@ -430,34 +524,114 @@ class Database:
 
     # ------------------------------------------------------------- restart etc.
 
-    def reset_stale_work(self) -> tuple[int, int]:
-        """After a process restart, 'processing' rows are orphaned.
+    def reconcile_job_completion(self, job_id: str) -> str | None:
+        """Finalize a job whose documents are all in a terminal state.
 
-        Terminal rows (succeeded/failed) are intentionally untouched.
-        Returns (reset_documents, interrupted_jobs).
+        If every document is ``succeeded``/``failed``, persist the factual
+        completion status (``completed_with_failures`` when at least one
+        failure exists) regardless of the stale job row status -- this heals
+        jobs left ``interrupted``/``error``/``running`` by a crash before the
+        final job update, including rows written by older program versions.
+
+        Returns the terminal job status, or ``None`` when unfinished
+        documents (pending/processing) still exist or the job is unknown.
+        """
+        job = self.get_job(job_id)
+        if job is None:
+            return None
+        counts = self.status_counts(job_id)
+        if counts["pending"] > 0 or counts["processing"] > 0:
+            return None
+        final_status = completion_status(counts["failed"])
+        if job["status"] != final_status or not job.get("finished_at"):
+            now = utc_now_iso()
+            with self._lock:
+                self._conn.execute(
+                    "UPDATE jobs SET status = ?, updated_at = ?, "
+                    "finished_at = COALESCE(finished_at, ?) WHERE job_id = ?",
+                    (final_status, now, now, job_id),
+                )
+        return final_status
+
+    def recover_after_restart(self) -> dict[str, int]:
+        """Crash recovery run once at process startup.
+
+        1. Orphaned ``processing`` documents (their owner process is gone)
+           go back to ``pending``; terminal rows are never touched.
+        2. Every non-terminal job row is reconciled against its documents:
+           * all documents terminal -> restore ``completed`` /
+             ``completed_with_failures`` (heals already-``interrupted`` rows
+             left by older builds too);
+           * still open and previously ``running`` -> ``interrupted`` so the
+             operator explicitly resumes;
+           * ``pending`` / ``interrupted`` / ``error`` with open work keep
+             their previous status.
+
+        Returns integer counters (JSON/health friendly).
         """
         now = utc_now_iso()
         with self._lock:
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
-                cur = self._conn.execute(
+                reset_docs = self._conn.execute(
                     "UPDATE documents SET status = 'pending', "
                     "claimed_by = NULL, claimed_at = NULL, updated_at = ? "
                     "WHERE status = 'processing'",
                     (now,),
-                )
-                reset_docs = cur.rowcount
-                cur2 = self._conn.execute(
-                    "UPDATE jobs SET status = 'interrupted', updated_at = ? "
-                    "WHERE status = 'running'",
-                    (now,),
-                )
-                interrupted_jobs = cur2.rowcount
+                ).rowcount
+
+                rows = self._conn.execute(
+                    "SELECT j.job_id AS job_id, j.status AS status, "
+                    "COALESCE(SUM(CASE WHEN d.status IN ('pending','processing') "
+                    "THEN 1 ELSE 0 END), 0) AS open_count, "
+                    "COALESCE(SUM(CASE WHEN d.status = 'failed' "
+                    "THEN 1 ELSE 0 END), 0) AS failed_count "
+                    "FROM jobs j LEFT JOIN documents d "
+                    "ON d.job_id = j.job_id "
+                    f"WHERE j.status NOT IN "
+                    f"({','.join('?' for _ in TERMINAL_JOB_STATUSES)}) "
+                    "GROUP BY j.job_id",
+                    TERMINAL_JOB_STATUSES,
+                ).fetchall()
+
+                interrupted_jobs = 0
+                completed_jobs = 0
+                for row in rows:
+                    if int(row["open_count"]) == 0:
+                        final_status = completion_status(int(row["failed_count"]))
+                        self._conn.execute(
+                            "UPDATE jobs SET status = ?, updated_at = ?, "
+                            "finished_at = COALESCE(finished_at, ?) "
+                            "WHERE job_id = ?",
+                            (final_status, now, now, row["job_id"]),
+                        )
+                        completed_jobs += 1
+                    elif row["status"] == "running":
+                        self._conn.execute(
+                            "UPDATE jobs SET status = 'interrupted', "
+                            "updated_at = ? WHERE job_id = ?",
+                            (now, row["job_id"]),
+                        )
+                        interrupted_jobs += 1
                 self._conn.execute("COMMIT")
-                return reset_docs, interrupted_jobs
+                return {
+                    "reset_documents": int(reset_docs),
+                    "interrupted_jobs": int(interrupted_jobs),
+                    "completed_jobs": int(completed_jobs),
+                }
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def reset_stale_work(self) -> tuple[int, int]:
+        """Backward-compatible wrapper around :meth:`recover_after_restart`.
+
+        Returns ``(reset_documents, newly_interrupted_jobs)`` exactly as
+        before; fully-terminal stale jobs are additionally healed to their
+        completion status by the recovery.
+        """
+        report = self.recover_after_restart()
+        return report["reset_documents"], report["interrupted_jobs"]
 
     def list_dispatches(self, job_id: str) -> list[dict[str, Any]]:
         with self._lock:

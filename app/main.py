@@ -40,8 +40,19 @@ logger = logging.getLogger("classifier.api")
 def _serialize_job(
     db: Database, manager: RunManager | None, job: dict[str, Any]
 ) -> dict[str, Any]:
-    documents = db.list_documents(job["job_id"])
+    # Read-side safety net: if every document is already terminal but the
+    # job row still shows interrupted/error/running (crash before the final
+    # status write, or an old database), reconcile before serializing so
+    # GET /jobs/{id} never displays a permanently "interrupted" finished job.
     counts = db.status_counts(job["job_id"])
+    all_terminal = counts["pending"] == 0 and counts["processing"] == 0
+    if all_terminal and counts["total"] > 0:
+        final_status = db.reconcile_job_completion(job["job_id"])
+        if final_status is not None and final_status != job["status"]:
+            refreshed = db.get_job(job["job_id"])
+            if refreshed is not None:
+                job = refreshed
+    documents = db.list_documents(job["job_id"])
     settings = db.get_node_settings()
     effective_limit = (
         int(job["vram_limit_mb"])
@@ -78,14 +89,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings.default_vram_limit_mb, settings.default_delay_ms
         )
         # Restart recovery: orphaned processing rows become pending again;
-        # terminal rows are left untouched.
-        reset_docs, interrupted_jobs = db.reset_stale_work()
-        if reset_docs or interrupted_jobs:
+        # running jobs with open work become interrupted; jobs whose documents
+        # are all terminal are restored to completed(_with_failures), which
+        # also heals old databases with rows stuck in "interrupted".
+        recovery = db.recover_after_restart()
+        reset_docs = recovery["reset_documents"]
+        interrupted_jobs = recovery["interrupted_jobs"]
+        completed_jobs = recovery["completed_jobs"]
+        if reset_docs or interrupted_jobs or completed_jobs:
             logger.info(
                 "startup recovery: %s stale document(s) -> pending, "
-                "%s job(s) -> interrupted",
+                "%s job(s) -> interrupted, %s fully settled job(s) finalized",
                 reset_docs,
                 interrupted_jobs,
+                completed_jobs,
             )
         node = SimulatedClassificationNode(
             db, model_resident_mb=settings.model_resident_mb
@@ -95,10 +112,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.db = db
         app.state.node = node
         app.state.manager = manager
-        app.state.startup_reset = {
-            "reset_documents": reset_docs,
-            "interrupted_jobs": interrupted_jobs,
-        }
+        app.state.startup_reset = recovery
         try:
             yield
         finally:
@@ -322,15 +336,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         counts = db.status_counts(job_id)
         if counts["pending"] == 0 and counts["processing"] == 0:
+            # Every document reached a terminal state.  Reconcile the job row
+            # as well: a crash can have killed the process before the final
+            # job status write, leaving it "interrupted"/"error"/"running".
+            final_status = db.reconcile_job_completion(job_id) or job["status"]
             return {
                 "job_id": job_id,
                 "started": False,
                 "running": False,
-                "status": job["status"],
+                "status": final_status,
                 "message": (
                     "所有文档均已到达终态"
                     f"（成功 {counts['succeeded']} / 失败 {counts['failed']}），"
-                    "没有需要续跑的文档。"
+                    "没有需要续跑的文档；作业状态已按终态文档核对为 "
+                    f"{final_status}，未新增派发记录。"
                 ),
             }
 
